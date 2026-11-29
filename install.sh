@@ -2,6 +2,7 @@
 # rgb-display-widget installer.
 #
 #   ./install.sh              link the backend scripts into ~/.local/bin and check dependencies
+#   ./install.sh autostart    restore the last-used lighting at every login
 #   ./install.sh reed-tpse    fetch upstream reed-tpse, apply patches/, build and install it
 #   ./install.sh serpantinum  [--enable] [SHELL_DIR]   install the Serpantinum bar button + popout
 #   ./install.sh help
@@ -88,10 +89,22 @@ cmd_reed() {
   say "Done. Check the display with:  reed-tpse info"
 }
 
+cmd_autostart() {
+  [[ -x "$BIN_DIR/rgb-ctl" ]] || die "run ./install.sh first"
+  mkdir -p "$SYSTEMD_USER_DIR"
+  sed "s#^ExecStart=.*#ExecStart=\"$BIN_DIR/rgb-ctl\" restore#" \
+      "$here/systemd/rgb-restore.service" > "$SYSTEMD_USER_DIR/rgb-restore.service"
+  echo "  installed $SYSTEMD_USER_DIR/rgb-restore.service"
+  systemctl --user daemon-reload
+  systemctl --user enable rgb-restore.service
+  say "Done. Your last-used lighting will be restored at login."
+}
+
 case "${1:-scripts}" in
   scripts|"")   cmd_scripts ;;
+  autostart)    cmd_autostart ;;
   reed-tpse)    cmd_reed ;;
   serpantinum)  shift; exec "$here/adapters/serpantinum/install.sh" "$@" ;;
-  help|-h|--help) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//' ;;
+  help|-h|--help) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//' ;;
   *) die "unknown command '$1' (try: ./install.sh help)" ;;
 esac

@@ -38,7 +38,14 @@ Rectangle {
     property real value: 100                // brightness 0..100 (scales the colour)
     property string status: ""
     property bool loading: true
-    property var pending: null
+    property var queue: []
+    property var presets: []                // [{ name, active }]
+    property bool editingPresets: false
+    property string confirmDelete: ""
+    property bool syncColor: false          // take the picker colour from the next preset list
+    property bool presetsStale: false
+    // Highlight shown ahead of the backend: null = trust the preset list, "" = none, else a preset name
+    property var pendingPreset: null
 
     function s(v) { return Math.round(v * ui) }
 
@@ -96,26 +103,79 @@ Rectangle {
             ? Object.assign({}, d, { current: m }) : d)
     }
 
-    // ---- command plumbing: one in flight, newest queued request wins ----
-    function send(args) { pending = args; if (!applyProc.running) pump() }
+    // ---- command plumbing: one in flight; a newer colour/mode for the same target replaces a queued one ----
+    function send(args) {
+        const q = queue.slice()
+        const tail = q[q.length - 1]
+        if (tail && tail[0] === "apply" && args[0] === "apply" && tail[1] === args[1]) q.pop()
+        q.push(args)
+        queue = q
+        if (!applyProc.running) pump()
+    }
     function pump() {
-        if (pending === null) return
-        applyProc.command = [backendDir + "/rgb-ctl"].concat(pending)
-        pending = null
+        if (queue.length === 0) return
+        applyProc.command = [backendDir + "/rgb-ctl"].concat(queue[0])
+        queue = queue.slice(1)
         applyProc.running = true
     }
     function targetArg() { return target < 0 ? "all" : String(target) }
 
-    function applyColor() { send(["apply", targetArg(), colorModeFor(), pickedHex(), "-"]); setLocalMode(colorModeFor()) }
-    function applyMode(m) { send(["apply", devicesForMode(m), m, pickedHex(), "-"]); setLocalMode(m) }
-    function refresh() { loading = true; if (!stateProc.running) stateProc.running = true; displayTab.refresh() }
+    function applyColor() { pendingPreset = ""; send(["apply", targetArg(), colorModeFor(), pickedHex(), "-"]); setLocalMode(colorModeFor()) }
+    function applyMode(m) { pendingPreset = ""; send(["apply", devicesForMode(m), m, pickedHex(), "-"]); setLocalMode(m) }
+    function refreshPresets() {
+        if (presetProc.running) presetsStale = true
+        else presetProc.running = true
+    }
+    function refresh() {
+        loading = true; editingPresets = false; confirmDelete = ""; syncColor = true
+        if (!stateProc.running) stateProc.running = true
+        displayTab.refresh()
+    }
+
+    function applyPreset(name) { pendingPreset = name; send(["preset", "apply", name]) }
+    function savePreset() { send(["preset", "save"]) }
+    function deletePreset(name) {
+        if (confirmDelete !== name) { confirmDelete = name; return }
+        confirmDelete = ""
+        send(["preset", "delete", name])
+    }
+    // Point the picker at the remembered colour, so the next mode click keeps it
+    function showColor(hex) {
+        const c = Qt.color("#" + hex)
+        hue = Math.max(0, c.hsvHue) * 100
+        sat = c.hsvSaturation
+        value = c.hsvValue * 100
+    }
 
     Process {
         id: applyProc
         stderr: StdioCollector { id: applyErr }
         onExited: (code, st) => {
             root.status = code !== 0 ? (applyErr.text.trim().split("\n")[0] || "rgb-ctl failed") : ""
+            // A preset can change every device's mode, so re-read them
+            if (applyProc.command[1] === "preset" && applyProc.command[2] === "apply") {
+                root.syncColor = true
+                if (!stateProc.running) stateProc.running = true
+            } else if (root.queue.length === 0) root.refreshPresets()
             root.pump()
+        }
+    }
+    Process {
+        id: presetProc
+        command: [root.backendDir + "/rgb-ctl", "preset", "list"]
+        stdout: StdioCollector { id: presetOut }
+        onExited: (code, st) => {
+            try {
+                const r = JSON.parse(presetOut.text)
+                root.presets = r.presets
+                // The list is authoritative again once nothing is left to apply
+                if (!applyProc.running && root.queue.length === 0) root.pendingPreset = null
+                if (root.syncColor && !root.dragging && !applyProc.running) {
+                    root.syncColor = false
+                    if (r.color) root.showColor(r.color)
+                }
+            } catch (e) { root.status = "Could not read presets" }
+            if (root.presetsStale) { root.presetsStale = false; Qt.callLater(root.refreshPresets) }
         }
     }
     Process {
@@ -128,6 +188,7 @@ Rectangle {
                 root.devices = JSON.parse(stateOut.text)
                 if (root.devices.length === 0) root.status = "No RGB devices found"
             } catch (e) { root.status = "Could not read devices" }
+            root.refreshPresets()
         }
     }
     Component.onCompleted: refresh()
@@ -253,7 +314,7 @@ Rectangle {
         // Modes (real list from the selected device)
         ColumnLayout {
             Layout.fillWidth: true; spacing: root.s(6)
-            Text { text: "MODE"; font.family: root.fontFamily; font.pixelSize: root.s(10); font.bold: true; color: root.subfg; font.letterSpacing: 1 }
+            Text { text: "LIGHTING MODE"; font.family: root.fontFamily; font.pixelSize: root.s(10); font.bold: true; color: root.subfg; font.letterSpacing: 1 }
             Flow {
                 Layout.fillWidth: true; spacing: root.s(6)
                 Repeater {
@@ -266,6 +327,49 @@ Rectangle {
                         surface: root.surface; hover: root.surfaceHi; accent: root.accent; accentText: root.accentText; fg: root.fg
                         fontFamily: root.fontFamily; ui: root.ui; cornerRadius: root.cornerRadius
                     }
+                }
+            }
+        }
+
+        // Presets: saved lighting for every device
+        ColumnLayout {
+            Layout.fillWidth: true; spacing: root.s(6)
+            RowLayout {
+                Layout.fillWidth: true
+                Text { text: "PRESETS"; font.family: root.fontFamily; font.pixelSize: root.s(10); font.bold: true; color: root.subfg; font.letterSpacing: 1; Layout.fillWidth: true }
+                Text {
+                    visible: root.presets.length > 0
+                    text: root.editingPresets ? "Done" : "Edit"
+                    font.family: root.fontFamily; font.pixelSize: root.s(11); color: root.subfg
+                    MouseArea {
+                        anchors.fill: parent; anchors.margins: -root.s(4); cursorShape: Qt.PointingHandCursor
+                        onClicked: { root.editingPresets = !root.editingPresets; root.confirmDelete = "" }
+                    }
+                }
+            }
+            Flow {
+                Layout.fillWidth: true; spacing: root.s(6)
+                Repeater {
+                    model: root.presets
+                    delegate: Chip {
+                        required property var modelData
+                        label: !root.editingPresets ? modelData.name
+                            : root.confirmDelete === modelData.name ? "Delete " + modelData.name + "?"
+                            : "✕ " + modelData.name
+                        active: !root.editingPresets
+                            && (root.pendingPreset === null ? modelData.active : root.pendingPreset === modelData.name)
+                        onClicked: root.editingPresets ? root.deletePreset(modelData.name) : root.applyPreset(modelData.name)
+                        surface: root.surface; hover: root.surfaceHi; accent: root.accent; accentText: root.accentText
+                        fg: root.editingPresets ? root.errorColor : root.fg
+                        fontFamily: root.fontFamily; ui: root.ui; cornerRadius: root.cornerRadius
+                    }
+                }
+                Chip {
+                    visible: !root.editingPresets
+                    label: "+ Save current"
+                    onClicked: root.savePreset()
+                    surface: "transparent"; hover: root.surfaceHi; accent: root.accent; accentText: root.accentText; fg: root.subfg
+                    fontFamily: root.fontFamily; ui: root.ui; cornerRadius: root.cornerRadius
                 }
             }
         }

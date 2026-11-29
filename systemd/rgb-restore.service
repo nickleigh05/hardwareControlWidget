@@ -1,0 +1,10 @@
+[Unit]
+Description=Restore the last-used RGB lighting
+After=openrgb-server.service
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/rgb-ctl restore
+
+[Install]
+WantedBy=default.target

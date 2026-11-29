@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+"""Remembers lighting for rgb-ctl: last-used state, presets, and restoring them.
+
+Not meant to be run directly; rgb-ctl calls it as:
+    rgb-store RGB_CTL devices                      (device JSON on stdin; cached and echoed)
+    rgb-store RGB_CTL record DEV MODE COLOR BRIGHT
+    rgb-store RGB_CTL restore
+    rgb-store RGB_CTL preset list | save [NAME] | apply NAME | delete NAME | rename OLD NEW
+
+Devices are keyed by name plus occurrence ("ENE DRAM#2"), because OpenRGB indexes
+can change between boots.
+"""
+import contextlib
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+CONF = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "rgb-display-widget")
+CACHE = os.path.join(CONF, "devices.json")
+LAST = os.path.join(CONF, "lighting.json")
+PRESETS = os.path.join(CONF, "presets.json")
+NAME_RE = re.compile(r"[A-Za-z0-9_-](?:[A-Za-z0-9 _-]{0,30}[A-Za-z0-9_-])?")
+RESTORE_TRIES = 15
+RESTORE_WAIT = float(os.environ.get("RGB_RESTORE_WAIT", "3"))
+
+
+def die(msg):
+    print("rgb-ctl: " + msg, file=sys.stderr)
+    sys.exit(2)
+
+
+def load(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return default
+    except (OSError, ValueError) as e:
+        die("cannot read %s: %s" % (path, e))
+
+
+def save(path, data):
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+@contextlib.contextmanager
+def locked():
+    os.makedirs(CONF, exist_ok=True)
+    with open(os.path.join(CONF, ".lock"), "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def keyed(devices):
+    """[(key, device)] in OpenRGB order."""
+    seen, out = {}, []
+    for d in devices:
+        seen[d["name"]] = seen.get(d["name"], 0) + 1
+        out.append(("%s#%d" % (d["name"], seen[d["name"]]), d))
+    return out
+
+
+def query_devices(ctl):
+    """Ask OpenRGB what is there now (rgb-ctl state also refreshes the cache)."""
+    r = subprocess.run([ctl, "state"], capture_output=True, text=True)
+    try:
+        return json.loads(r.stdout) if r.returncode == 0 else []
+    except ValueError:
+        return []
+
+
+def cached_devices(ctl):
+    return load(CACHE, []) or query_devices(ctl)
+
+
+def canonical_mode(device, mode):
+    return next((m for m in device["modes"] if m.lower() == mode.lower()), None)
+
+
+def cmd_devices():
+    devices = json.load(sys.stdin)
+    if devices:
+        with locked():
+            save(CACHE, devices)
+    print(json.dumps(devices))
+
+
+def cmd_record(ctl, dev, mode, color, bright):
+    devices = cached_devices(ctl)
+    wanted = None if dev == "all" else {int(i) for i in dev.split(",")}
+    if wanted is not None and not wanted <= {d["index"] for d in devices}:
+        devices = query_devices(ctl)
+    if mode == "-" and color != "-":
+        mode = "Static"
+    with locked():
+        last = load(LAST, {})
+        for key, d in keyed(devices):
+            if wanted is not None and d["index"] not in wanted:
+                continue
+            entry = dict(last.get(key, {}))
+            if mode != "-":
+                name = canonical_mode(d, mode)
+                if name is None:
+                    continue
+                entry["mode"] = name
+            if "mode" not in entry:
+                entry["mode"] = d["current"]
+            if color != "-":
+                entry["color"] = color.upper()
+            if bright != "-":
+                entry["brightness"] = int(bright)
+            last[key] = entry
+        save(LAST, last)
+
+
+def apply_lighting(ctl, lighting, devices):
+    """Send a {key: entry} map to the hardware in one OpenRGB call. Returns the keys applied."""
+    args, applied = [], []
+    for key, d in keyed(devices):
+        e = lighting.get(key)
+        if not e:
+            continue
+        args += ["-d", str(d["index"]), "-m", e["mode"]]
+        if e.get("color") and e["mode"].lower() != "off":
+            args += ["-c", e["color"]]
+        if "brightness" in e:
+            args += ["-b", str(e["brightness"])]
+        applied.append(key)
+    if applied:
+        r = subprocess.run([ctl, "raw"] + args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        if r.returncode != 0:
+            die((r.stderr.strip().splitlines() or ["openrgb failed"])[0])
+    return applied
+
+
+def cmd_restore(ctl):
+    last = load(LAST, {})
+    if not last:
+        print("rgb-ctl: nothing to restore yet")
+        return
+    # Right after login the i2c devices may not all be visible yet, so wait for them.
+    for attempt in range(RESTORE_TRIES):
+        devices = query_devices(ctl)
+        missing = set(last) - {k for k, _ in keyed(devices)}
+        if not missing:
+            break
+        if attempt < RESTORE_TRIES - 1:
+            time.sleep(RESTORE_WAIT)
+    applied = apply_lighting(ctl, last, devices)
+    print("rgb-ctl: restored %d of %d devices" % (len(applied), len(last)))
+    if missing:
+        die("not detected: " + ", ".join(sorted(missing)))
+
+
+def white_preset(devices):
+    """The starter preset: everything solid white, motherboard off."""
+    out = {}
+    for key, d in keyed(devices):
+        mode = canonical_mode(d, "Off" if d["type"] == "Motherboard" else "Static")
+        if mode:
+            out[key] = {"mode": mode} if mode == "Off" else {"mode": mode, "color": "FFFFFF"}
+    return out
+
+
+def load_presets(ctl):
+    """{name: {key: entry}}. Created with "White" the first time; call with the lock free."""
+    if not os.path.exists(PRESETS):
+        starter = white_preset(cached_devices(ctl))
+        if not starter:
+            return {}
+        with locked():
+            if not os.path.exists(PRESETS):
+                save(PRESETS, {"White": starter})
+    return load(PRESETS, {})
+
+
+def check_name(name):
+    if not NAME_RE.fullmatch(name):
+        die("preset names are 1-32 letters, digits, spaces, _ or -")
+
+
+def matches(preset, last):
+    def same(a, b):
+        if b is None or a["mode"] != b.get("mode"):
+            return False
+        return a["mode"] == "Off" or a.get("color") == b.get("color")
+    return bool(preset) and all(same(e, last.get(k)) for k, e in preset.items())
+
+
+def cmd_preset(ctl, action="list", *names):
+    presets = load_presets(ctl)
+    if action == "list" and not names:
+        last = load(LAST, {})
+        lit = [last[k] for k, _ in keyed(load(CACHE, [])) if k in last and last[k]["mode"] != "Off"]
+        print(json.dumps({
+            "presets": [{"name": n, "active": matches(p, last)} for n, p in presets.items()],
+            "color": next((e["color"] for e in lit if e.get("color")), None),
+        }))
+        return
+
+    if action == "save" and len(names) <= 1:
+        devices = query_devices(ctl)
+        if not devices:
+            die("no RGB devices found")
+        last = load(LAST, {})
+        snapshot, unknown = {}, []
+        for key, d in keyed(devices):
+            if key in last:
+                snapshot[key] = last[key]
+            else:
+                unknown.append(d["name"])
+        if unknown:
+            # OpenRGB cannot report colours, so only lighting set through rgb-ctl can be saved.
+            die("set lighting here first for: " + ", ".join(unknown))
+        if names:
+            check_name(names[0])
+        with locked():
+            presets = load(PRESETS, {})
+            if names:
+                name = names[0]
+            else:
+                n = 1
+                while "Preset %d" % n in presets:
+                    n += 1
+                name = "Preset %d" % n
+            presets[name] = snapshot
+            save(PRESETS, presets)
+        print(name)
+        return
+
+    if action in ("apply", "delete") and len(names) == 1 or action == "rename" and len(names) == 2:
+        name = names[0]
+        if name not in presets:
+            die("no preset called " + name)
+        if action == "apply":
+            devices = query_devices(ctl)
+            applied = apply_lighting(ctl, presets[name], devices)
+            if not applied:
+                die("none of this preset's devices were found")
+            with locked():
+                last = load(LAST, {})
+                last.update({k: presets[name][k] for k in applied})
+                save(LAST, last)
+            return
+        with locked():
+            presets = load(PRESETS, {})
+            if action == "delete":
+                presets.pop(name, None)
+            else:
+                new = names[1]
+                check_name(new)
+                if new in presets:
+                    die("a preset called %s already exists" % new)
+                presets = {new if n == name else n: p for n, p in presets.items()}
+            save(PRESETS, presets)
+        return
+
+    die("usage: preset list | save [NAME] | apply NAME | delete NAME | rename OLD NEW")
+
+
+def main():
+    ctl, cmd, args = sys.argv[1], sys.argv[2], sys.argv[3:]
+    if cmd == "devices":
+        cmd_devices()
+    elif cmd == "record":
+        cmd_record(ctl, *args)
+    elif cmd == "restore":
+        cmd_restore(ctl)
+    elif cmd == "preset":
+        cmd_preset(ctl, *args)
+    else:
+        die("unknown store command")
+
+
+if __name__ == "__main__":
+    main()

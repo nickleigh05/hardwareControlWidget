@@ -3,6 +3,8 @@
 #
 #   rgb-ctl state                          JSON: devices, their modes, current mode
 #   rgb-ctl apply DEV MODE COLOR BRIGHT    DEV = index|all|i,j,k ; MODE/COLOR/BRIGHT = value or "-" to skip
+#   rgb-ctl restore                        reapply the last-used lighting
+#   rgb-ctl preset list | save [NAME] | apply NAME | delete NAME | rename OLD NEW
 #   rgb-ctl profiles | profile NAME
 #
 # Uses a running `openrgb --server` (fast, no hardware re-probe) when one is
@@ -21,10 +23,19 @@ fi
 
 die() { echo "rgb-ctl: $*" >&2; exit 2; }
 
+# OpenRGB processes probing the SMBus at the same time lose devices (RAM goes first)
+# and can crash, so every call waits its turn.
+LOCK="${XDG_RUNTIME_DIR:-/tmp}/rgb-ctl-$UID.lock"
+openrgb_run() { flock -w 60 "$LOCK" "$OR" "${CONN[@]}" "$@"; }
+
+# Last-used state and presets live in rgb-store, next to the real (unlinked) script.
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+store() { python3 -I "${SELF%/*}/rgb-store" "$SELF" "$@"; }
+
 cmd="${1:-}"; shift || true
 case "$cmd" in
   state)
-    "$OR" "${CONN[@]}" -ld 2>/dev/null | python3 -I -c '
+    openrgb_run -ld 2>/dev/null | python3 -I -c '
 import sys, re, json, shlex
 devs, cur = [], None
 for line in sys.stdin:
@@ -43,7 +54,7 @@ for line in sys.stdin:
             cur["modes"].append(tok)
     elif s.startswith("Zones:"):
         cur["zones"] = shlex.split(s.split(":", 1)[1])
-print(json.dumps(devs))'
+print(json.dumps(devs))' | store devices
     ;;
 
   apply)
@@ -73,15 +84,21 @@ print(json.dumps(devs))'
       IFS=, read -ra ids <<< "$dev"
       for id in "${ids[@]}"; do args+=(-d "$id" "${opts[@]}"); done
     fi
-    exec "$OR" "${CONN[@]}" "${args[@]}"
+    openrgb_run "${args[@]}"
+    # The lighting did change, so a failure to remember it is only a warning.
+    store record "$dev" "$mode" "$color" "$bright" || echo "rgb-ctl: could not save lighting state" >&2
     ;;
+
+  restore) store restore ;;
+  preset)  store preset "$@" ;;
+  raw)     openrgb_run "$@" ;;     # internal: used by rgb-store
 
   profiles)
     ls -1 "${XDG_CONFIG_HOME:-$HOME/.config}/OpenRGB/"*.orp 2>/dev/null | xargs -rn1 basename | sed 's/\.orp$//' || true
     ;;
   profile)
     [[ "${1:-}" =~ ^[A-Za-z0-9._-]+$ ]] || die "bad profile name"
-    exec "$OR" "${CONN[@]}" -p "$1"
+    openrgb_run -p "$1"
     ;;
-  *) die "usage: state | apply DEV MODE COLOR BRIGHT | profiles | profile NAME" ;;
+  *) die "usage: state | apply DEV MODE COLOR BRIGHT | restore | preset ... | profiles | profile NAME" ;;
 esac
